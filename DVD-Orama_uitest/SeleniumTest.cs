@@ -1,7 +1,11 @@
-using System;
-using System.Collections.Generic;
 using OpenQA.Selenium;
 using OpenQA.Selenium.Firefox;
+using OpenQA.Selenium.Support.UI;
+using System;
+using System.Collections.Generic;
+using System.Net.Http;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Xunit;
 using Xunit.Abstractions;
 
@@ -11,73 +15,122 @@ namespace DVD_Orama_uitest
     {
         private readonly IWebDriver _driver;
         private readonly ITestOutputHelper _output;
+        private readonly HttpClient _http = new HttpClient();
+
+        private const string ApiUrl = "https://dvd-oramaservices-e5bfgqbse9g5edg7.swedencentral-01.azurewebsites.net/api/movie";
+        private const string FrontendUrl = "file:///C:/Users/bjark/source/repos/DVD-Orama_Frontend/index.html";
 
         public SeleniumTestGet(ITestOutputHelper output)
         {
             _output = output;
 
-            // Create Firefox driver service pointing to the folder that contains geckodriver.
-            // Use "geckodriver" or "geckodriver.exe" depending on your file name.
             var service = FirefoxDriverService.CreateDefaultService(@"C:\webDrivers", "geckodriver.exe");
             service.HideCommandPromptWindow = true;
 
             var options = new FirefoxOptions();
             options.AcceptInsecureCertificates = true;
+            options.BinaryLocation = @"C:\Program Files\Mozilla Firefox\firefox.exe"; // add this line
 
             _driver = new FirefoxDriver(service, options, TimeSpan.FromSeconds(60));
             _driver.Manage().Timeouts().ImplicitWait = TimeSpan.FromSeconds(5);
         }
 
-        // Simple record type for expected albums
-        private sealed record Album(int Id, string Title, string Artist, int LengthSeconds, int Year);
+        // Matches your API's exact JSON field names
+        private sealed record Movie(
+            [property: JsonPropertyName("movieId")] int MovieId,
+            [property: JsonPropertyName("title")] string Title,
+            [property: JsonPropertyName("duration")] int Duration,
+            [property: JsonPropertyName("publicationYear")] int PublicationYear
+        );
+
+        private List<Movie> FetchMoviesFromApi()
+        {
+            var json = _http.GetStringAsync(ApiUrl).Result;
+            _output.WriteLine($"API response: {json}");
+
+            var movies = JsonSerializer.Deserialize<List<Movie>>(json,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+
+            return movies ?? throw new InvalidOperationException("API returned null or empty movie list");
+        }
 
         [Fact]
-        public void AlbumsAreDisplayedOnPage()
+        public void MoviesAreDisplayedOnPage()
         {
-            // Configure the URL of the app under test via environment or change the default below.
-            var baseUrl = "file:///C:/Users/Bruger/source/repos/DRMicroProject_Frontend/index.html";
-            _output.WriteLine($"Navigating to: {baseUrl}");
-            _driver.Navigate().GoToUrl(baseUrl);
+            // 1. Fetch ground truth from the real backend
+            var expectedMovies = FetchMoviesFromApi();
+            _output.WriteLine($"Fetched {expectedMovies.Count} movies from API");
 
-            var expectedRecords = new List<Album>
-            {
-                new Album(1, "Bohemian Rhapsody", "Queen", 354, 1975),
-                new Album(2, "Imagine", "John Lennon", 183, 1971),
-                new Album(3, "Stairway to Heaven", "Led Zeppelin", 482, 1971)
-            };
+            // 2. Open the frontend
+            _output.WriteLine($"Navigating to: {FrontendUrl}");
+            _driver.Navigate().GoToUrl(FrontendUrl);
 
-            foreach (var album in expectedRecords)
+            // 3. Assert every API movie appears in the UI
+            foreach (var movie in expectedMovies)
             {
-                // Build an XPath that looks for any element containing all four pieces of text.
-                // This is tolerant to different DOM structures (rows, cards, etc.) as long as the texts
-                // are visible within the same containing element.
                 var xpath =
-                    $"//*[contains(normalize-space(.), '{EscapeQuotes(album.Title)}') and contains(normalize-space(.), '{EscapeQuotes(album.Artist)}') and contains(normalize-space(.), '{album.LengthSeconds}') and contains(normalize-space(.), '{album.Year}')]";
+                    $"//*[contains(normalize-space(.), '{EscapeQuotes(movie.Title)}') " +
+                    $"and contains(normalize-space(.), '{movie.Duration}') " +
+                    $"and contains(normalize-space(.), '{movie.PublicationYear}')]";
 
                 var found = _driver.FindElements(By.XPath(xpath));
-                var message = $"Album not found: Title='{album.Title}', Artist='{album.Artist}', Length='{album.LengthSeconds}', Year='{album.Year}'";
+                var message = $"Movie not found in UI: Title='{movie.Title}', " +
+                              $"Duration='{movie.Duration}', Year='{movie.PublicationYear}'";
+
                 Assert.True(found.Count > 0, message);
-                _output.WriteLine($"Found album: {album.Title} (matches: {found.Count})");
+                _output.WriteLine($"✓ Found: {movie.Title} ({movie.PublicationYear})");
+            }
+        }
+        [Fact]
+        public void MovieModalShowsCorrectTitle()
+        {
+            var expectedMovies = FetchMoviesFromApi();
+            _output.WriteLine($"Fetched {expectedMovies.Count} movies from API");
+
+            _driver.Navigate().GoToUrl(FrontendUrl);
+
+            // Wait for Vue to render the table (ajax load)
+            var wait = new WebDriverWait(_driver, TimeSpan.FromSeconds(10));
+            wait.Until(d => d.FindElements(By.CssSelector("button[data-toggle='modal']")).Count > 0);
+
+            var buttons = _driver.FindElements(By.CssSelector("button[data-toggle='modal']"));
+
+            // Test the 2nd and last button — avoids the "always grabs first" bug
+            var indicesToTest = new[] { 1, buttons.Count - 1 };
+
+            foreach (var i in indicesToTest)
+            {
+                var button = buttons[i];
+                var expectedTitle = button.GetAttribute("data-title"); // ground truth from the DOM
+                _output.WriteLine($"Clicking button {i}: expecting title '{expectedTitle}'");
+
+                button.Click();
+
+                // Wait for modal to become visible
+                wait.Until(d => d.FindElement(By.Id("movieModal")).Displayed);
+
+                var actualTitle = _driver.FindElement(By.Id("modal-title")).Text;
+                _output.WriteLine($"Modal shows title: '{actualTitle}'");
+
+                Assert.Equal(expectedTitle, actualTitle);
+
+                // Close modal before next iteration
+                _driver.FindElement(By.CssSelector("#movieModal .close")).Click();
+
+                // Wait for modal to fully close before clicking next button
+                wait.Until(d => !d.FindElement(By.Id("movieModal")).Displayed);
             }
         }
 
-        // Helper to escape single quotes inside XPath string when needed (simple replacement).
         private static string EscapeQuotes(string input) =>
             input?.Replace("'", "\"") ?? string.Empty;
 
         public void Dispose()
         {
-            try
-            {
-                _driver?.Quit();
-            }
-            catch
-            {
-                // swallow exceptions on cleanup
-            }
-            finally
-            {
-                _driver?.Dispose();
-            }
+            _http.Dispose();
+            try { _driver?.Quit(); }
+            catch { }
+            finally { _driver?.Dispose(); }
         }
     }
+}
