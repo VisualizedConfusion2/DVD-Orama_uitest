@@ -19,7 +19,212 @@ namespace DVD_Orama_uitest
 
         private const string ApiUrl = "https://dvd-oramaservices-e5bfgqbse9g5edg7.swedencentral-01.azurewebsites.net/api/movie";
         private const string FrontendUrl = "file:///C:/Users/bjark/source/repos/DVD-Orama_Frontend/index.html";
+        private const string ApiSearchUrl = "https://dvd-oramaservices-e5bfgqbse9g5edg7.swedencentral-01.azurewebsites.net/api/movie/search";
+        private const string ApiGenreUrl = "https://dvd-oramaservices-e5bfgqbse9g5edg7.swedencentral-01.azurewebsites.net/api/genre";
+        private const string ApiStreamingUrl = "https://dvd-oramaservices-e5bfgqbse9g5edg7.swedencentral-01.azurewebsites.net/api/streamingservice";
 
+        private sealed record Genre(
+            [property: JsonPropertyName("id")] int Id,
+            [property: JsonPropertyName("name")] string Name
+        );
+
+        private List<Movie> FetchMoviesByTitle(string title)
+        {
+            var json = _http.GetStringAsync($"{ApiSearchUrl}?title={title}").Result;
+            return JsonSerializer.Deserialize<List<Movie>>(json,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new List<Movie>();
+        }
+
+        private List<Movie> FetchMoviesByGenre(string genre)
+        {
+            var json = _http.GetStringAsync($"{ApiSearchUrl}?genres={genre}").Result;
+            return JsonSerializer.Deserialize<List<Movie>>(json,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new List<Movie>();
+        }
+
+        private List<string> FetchGenresFromApi()
+        {
+            var json = _http.GetStringAsync(ApiGenreUrl).Result;
+            var genres = JsonSerializer.Deserialize<List<Genre>>(json,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            return genres?.Select(g => g.Name).ToList() ?? new List<string>();
+        }
+
+        private List<string> FetchStreamingServicesFromApi()
+        {
+            var json = _http.GetStringAsync(ApiStreamingUrl).Result;
+            return JsonSerializer.Deserialize<List<string>>(json,
+                new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? new List<string>();
+        }
+
+        [Fact]
+        public void GenreDropdown_PopulatesFromApi()
+        {
+            var expectedGenres = FetchGenresFromApi();
+            _output.WriteLine($"Fetched {expectedGenres.Count} genres from API");
+
+            _driver.Navigate().GoToUrl(FrontendUrl);
+
+            var wait = new WebDriverWait(_driver, TimeSpan.FromSeconds(10));
+
+            // Wait until the genre dropdown specifically has more than 1 option
+            var genreDropdown = _driver.FindElement(By.CssSelector(".filter-select"));
+            wait.Until(d => genreDropdown.FindElements(By.TagName("option")).Count > 1);
+
+            var actualOptions = genreDropdown.FindElements(By.TagName("option"))
+                .Select(o => o.Text.Trim().ToLower())
+                .Where(o => o != "all genres")
+                .ToList();
+
+            foreach (var genre in expectedGenres)
+            {
+                Assert.Contains(genre.ToLower(), actualOptions);
+                _output.WriteLine($"✓ Genre found in dropdown: {genre}");
+            }
+        }
+
+        [Fact]
+        public void StreamingServiceDropdown_PopulatesFromApi()
+        {
+            var expectedServices = FetchStreamingServicesFromApi();
+            _output.WriteLine($"Fetched {expectedServices.Count} streaming services from API");
+
+            _driver.Navigate().GoToUrl(FrontendUrl);
+
+            var wait = new WebDriverWait(_driver, TimeSpan.FromSeconds(10));
+
+            // Wait until the streaming service dropdown specifically has more than 1 option
+            var serviceDropdown = _driver.FindElements(By.CssSelector(".filter-select"))[1];
+            wait.Until(d => serviceDropdown.FindElements(By.TagName("option")).Count > 1);
+
+            var actualOptions = serviceDropdown.FindElements(By.TagName("option"))
+                .Select(o => o.Text.Trim().ToLower())
+                .Where(o => o != "all services")
+                .ToList();
+
+            foreach (var service in expectedServices)
+            {
+                Assert.Contains(service.ToLower(), actualOptions);
+                _output.WriteLine($"✓ Streaming service found in dropdown: {service}");
+            }
+        }
+        [Fact]
+        public void TitleSearch_ReturnsCorrectMovies()
+        {
+            var searchTerm = "a"; // broad enough to get results
+            var expectedMovies = FetchMoviesByTitle(searchTerm);
+            _output.WriteLine($"API returned {expectedMovies.Count} movies for title '{searchTerm}'");
+
+            _driver.Navigate().GoToUrl(FrontendUrl);
+
+            var wait = new WebDriverWait(_driver, TimeSpan.FromSeconds(10));
+            wait.Until(d => d.FindElements(By.CssSelector("tbody tr")).Count > 0);
+
+            // Type in search box and click search
+            var searchInput = _driver.FindElement(By.CssSelector(".search-input"));
+            searchInput.Clear();
+            searchInput.SendKeys(searchTerm);
+            _driver.FindElement(By.CssSelector(".search-btn")).Click();
+
+            // Wait for table to update
+            wait.Until(d => d.FindElements(By.CssSelector("tbody tr")).Count == expectedMovies.Count);
+
+            var rows = _driver.FindElements(By.CssSelector("tbody tr"));
+            Assert.Equal(expectedMovies.Count, rows.Count);
+            _output.WriteLine($"✓ Table shows {rows.Count} rows, API returned {expectedMovies.Count}");
+
+            foreach (var movie in expectedMovies)
+            {
+                var found = _driver.FindElements(By.XPath(
+                    $"//td[contains(normalize-space(.), '{EscapeQuotes(movie.Title)}')]"));
+                Assert.True(found.Count > 0, $"Movie '{movie.Title}' not found in table after search");
+                _output.WriteLine($"✓ Found in table: {movie.Title}");
+            }
+        }
+
+        [Fact]
+        public void TitleSearch_NoResults_ShowsEmptyTable()
+        {
+            _driver.Navigate().GoToUrl(FrontendUrl);
+
+            var wait = new WebDriverWait(_driver, TimeSpan.FromSeconds(10));
+            wait.Until(d => d.FindElements(By.CssSelector("tbody tr")).Count > 0);
+
+            var searchInput = _driver.FindElement(By.CssSelector(".search-input"));
+            searchInput.Clear();
+            searchInput.SendKeys("xqzjklmnop");
+            _driver.FindElement(By.CssSelector(".search-btn")).Click();
+
+            wait.Until(d => d.FindElements(By.CssSelector("tbody tr")).Count == 0);
+
+            var rows = _driver.FindElements(By.CssSelector("tbody tr"));
+            Assert.Empty(rows);
+            _output.WriteLine("✓ Empty table shown for no-results search");
+        }
+
+        [Fact]
+        public void ClearSearch_RestoresAllMovies()
+        {
+            var allMovies = FetchMoviesFromApi();
+
+            _driver.Navigate().GoToUrl(FrontendUrl);
+
+            var wait = new WebDriverWait(_driver, TimeSpan.FromSeconds(10));
+            wait.Until(d => d.FindElements(By.CssSelector("tbody tr")).Count > 0);
+
+            // Search for something specific
+            var searchInput = _driver.FindElement(By.CssSelector(".search-input"));
+            searchInput.Clear();
+            searchInput.SendKeys("harry");
+            _driver.FindElement(By.CssSelector(".search-btn")).Click();
+
+            // Wait for filtered results
+            wait.Until(d => d.FindElements(By.CssSelector("tbody tr")).Count < allMovies.Count);
+
+            // Click clear
+            _driver.FindElement(By.CssSelector(".clear-btn")).Click();
+
+            // Wait for all movies to return
+            wait.Until(d => d.FindElements(By.CssSelector("tbody tr")).Count == allMovies.Count);
+
+            var rows = _driver.FindElements(By.CssSelector("tbody tr"));
+            Assert.Equal(allMovies.Count, rows.Count);
+            _output.WriteLine($"✓ Clear restored all {rows.Count} movies");
+        }
+
+        [Fact]
+        public void GenreFilter_ReturnsCorrectMovies()
+        {
+            var genres = FetchGenresFromApi();
+            Assert.NotEmpty(genres);
+            var testGenre = genres.First();
+            var expectedMovies = FetchMoviesByGenre(testGenre);
+            _output.WriteLine($"Testing genre '{testGenre}', API returned {expectedMovies.Count} movies");
+
+            _driver.Navigate().GoToUrl(FrontendUrl);
+
+            var wait = new WebDriverWait(_driver, TimeSpan.FromSeconds(10));
+
+            // Wait specifically for the genre dropdown to have more than 1 option
+            wait.Until(d => d.FindElements(By.CssSelector(".filter-select"))[0]
+                .FindElements(By.TagName("option")).Count > 1);
+
+            // Debug
+            var dropdown = _driver.FindElements(By.CssSelector(".filter-select"))[0];
+            var options = dropdown.FindElements(By.TagName("option"))
+                .Select(o => o.Text.Trim())
+                .ToList();
+            _output.WriteLine($"Available options: {string.Join(", ", options)}");
+
+            SelectDropdownByText(_driver, 0, testGenre);
+            _driver.FindElement(By.CssSelector(".search-btn")).Click();
+
+            wait.Until(d => d.FindElements(By.CssSelector("tbody tr")).Count == expectedMovies.Count);
+
+            var rows = _driver.FindElements(By.CssSelector("tbody tr"));
+            Assert.Equal(expectedMovies.Count, rows.Count);
+            _output.WriteLine($"✓ Table shows {rows.Count} rows for genre '{testGenre}'");
+        }
         public SeleniumTestGet(ITestOutputHelper output)
         {
             _output = output;
@@ -123,7 +328,27 @@ namespace DVD_Orama_uitest
         }
 
         private static string EscapeQuotes(string input) =>
-            input?.Replace("'", "\"") ?? string.Empty;
+        input?.Replace("'", "\"") ?? string.Empty;
+
+        private void SelectDropdownByText(IWebDriver driver, int dropdownIndex, string text)
+        {
+            var selects = driver.FindElements(By.CssSelector(".filter-select"));
+            var select = selects[dropdownIndex];
+            var dropdown = _driver.FindElements(By.CssSelector(".filter-select"))[0];
+            var options = dropdown.FindElements(By.TagName("option"))
+                .Select(o => o.Text.Trim())
+                .ToList();
+            _output.WriteLine($"Available options: {string.Join(", ", options)}");
+            // Find and click the specific option element directly
+            var option = select.FindElements(By.TagName("option"))
+                .FirstOrDefault(o => o.Text.Trim().ToLower() == text.ToLower());
+
+
+            if (option == null)
+                throw new Exception($"Option '{text}' not found in dropdown {dropdownIndex}");
+
+            option.Click();
+        }
 
         public void Dispose()
         {
